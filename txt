@@ -1,0 +1,517 @@
+#!/bin/bash
+# ============================================================
+# extract-gitlab-info.sh — VERSION AMÉLIORÉE v2
+#
+# Améliorations vs original :
+#   [A1] Détection via spring-boot-maven-plugin
+#   [A2] Détection fallback via dépendances org.springframework.*
+#   [A3] Descente dans les sous-modules Maven (projets multi-modules)
+#   [A4] Détection BOM interne BCEF : fr.bcef:bcef-spring-boot-bom
+#        → version BOM ex: "2.6.3-2024-01" donne Spring Boot "2.6.3"
+#   [A5] Support Gradle (build.gradle / build.gradle.kts)
+#   [A6] Colonne SPRING_DETECTED : trace la stratégie de détection
+#   [A7] Résolution de ${project.parent.version} (cas fréquent BCEF)
+#        → valeur "?" dans le CSV original, désormais résolue depuis <parent><version>
+#
+# Cohérence avec la doc Confluence "Fichier Excel des pipelines BCEF" :
+#   - SPRING_BOOT_VERSION ne doit plus contenir "?", "${project.parent.version}"
+#     car le fichier Excel (formule SPRING_BOOT_MAJOR_MINOR) exclut ces valeurs
+#     et les affiche comme non-détectées dans les TCD Spring Boot / Spring Framework
+#   - La version du BOM BCEF encode la version SB : X.Y.Z-YYYYMMDD → on extrait X.Y.Z
+#   - Valeurs spéciales gérées : N/A, ?, ${...}, VIA_BOM_*
+# ============================================================
+
+if [[ $# -ne 1 ]]; then
+    echo "Usage: $(basename "$0") <token GitLab>"
+    exit 1
+fi
+
+git_token=$1
+API_URL="https://gitlab-dogen.group.echonet/api/v4"
+
+# [A4] BOM interne BCEF officiel (groupId: fr.bcef, artifactId: bcef-spring-boot-bom)
+# Convention de version : X.Y.Z-YYYYMMDD (ex: 2.6.3-2024-01 → Spring Boot 2.6.3)
+BCEF_BOM_ARTIFACT="bcef-spring-boot-bom"
+
+page_size=100
+page=1
+
+# ============================================================
+# FONCTIONS UTILITAIRES
+# ============================================================
+
+get_projects() {
+    curl -ksf --header "PRIVATE-TOKEN: $git_token" \
+        "${API_URL}/projects?simple=true&membership=true&order_by=id&per_page=${page_size}&page=${page}" \
+        | jq -r '.[] | "\(.id),\(.name),\(.web_url),\(.namespace.path)"'
+}
+
+get_branches() {
+    local branches=""
+    local page_size=100
+    local page=1
+    while true; do
+        branches_tmp=$(curl -ksf --header "PRIVATE-TOKEN: $git_token" \
+            "${API_URL}/projects/$1/repository/branches?per_page=${page_size}&page=${page}" \
+            | jq -r '.[] | "\(.name)@\(.default)@\(.protected)@\(.merged)@\(.commit.committed_date)"')
+        if [[ -n "$branches_tmp" ]]; then
+            if [[ $page -gt 1 ]]; then
+                branches=$(echo -e "${branches}\n${branches_tmp}")
+            else
+                branches="$branches_tmp"
+            fi
+        else
+            break
+        fi
+        page=$((page+1))
+    done
+    echo "$branches"
+}
+
+# Récupère et normalise un pom.xml depuis GitLab
+# Usage : fetch_and_process_pom <project_id> <branch> <encoded_path> <output_file>
+# Retourne : OUI | NON
+fetch_and_process_pom() {
+    local proj_id=$1 branch=$2 encoded_path=$3 out_file=$4
+    curl -ksf --header "PRIVATE-TOKEN: $git_token" \
+        "$API_URL/projects/$proj_id/repository/files/${encoded_path}?ref=$branch" \
+        | jq -r '.content' > "${out_file}.base64"
+    if [[ -s "${out_file}.base64" && "$(cat "${out_file}.base64")" != "null" ]]; then
+        base64 -di "${out_file}.base64" \
+            | tr -d '\n\r' \
+            | awk '{$1=$1; print}' \
+            | sed 's/> */>/g; s/ *</</g' \
+            | perl -pe 's/<!--.*?-->//g' > "$out_file"
+        echo "OUI"
+    else
+        echo "NON"
+    fi
+}
+
+# [A7] Résolution récursive d'une propriété Maven (max 5 niveaux)
+# Cas spécial : ${project.parent.version} → lire <parent><version> dans le pom
+resolve_maven_property() {
+    local version=$1
+    local pom_file=$2
+    local counter=0
+
+    while [[ "$version" =~ \$\{([^}]+)\} && $counter -lt 5 ]]; do
+        ((counter++))
+        local prop_name="${BASH_REMATCH[1]}"
+
+        # [A7] Cas spécial : ${project.parent.version} → extraire depuis <parent><version>
+        if [[ "$prop_name" == "project.parent.version" || "$prop_name" == "project.version" ]]; then
+            local parent_version
+            parent_version=$(grep -oP '(?<=<parent>).{0,300}(?=</parent>)' "$pom_file" \
+                | grep -oP '(?<=<version>)[^<]+' | head -1)
+            if [[ -n "$parent_version" ]]; then
+                version="$parent_version"
+            else
+                # Impossible à résoudre → on marque clairement
+                version="UNRESOLVED_PARENT_VERSION"
+            fi
+            break
+        fi
+
+        local prop_value
+        prop_value="$(sed -En "s#.*<(${prop_name})>([^<]*)<\/\1>.*#\2#p" "$pom_file")"
+        if [[ -n "$prop_value" ]]; then
+            version="$prop_value"
+        else
+            # Propriété non définie localement (héritée d'un parent externe)
+            version="UNRESOLVED_PROP_${prop_name}"
+            break
+        fi
+    done
+    echo "$version"
+}
+
+# [A4] Extrait la version Spring Boot depuis la version du BOM BCEF
+# Convention : X.Y.Z-YYYYMMDD → retourne X.Y.Z
+extract_sb_version_from_bom() {
+    local bom_version=$1
+    # Extraire la partie sémantique avant le premier "-" de date
+    # Ex: 2.6.3-2024-01 → 2.6.3 | 3.1.0-2023-11 → 3.1.0
+    echo "$bom_version" | grep -oP '^[0-9]+\.[0-9]+\.[0-9]+'
+}
+
+# ============================================================
+# [CORE] Analyse d'un pom.xml — retourne SB_VERSION|SF_VERSION|DETECTED_VIA
+# Ordre de priorité aligné sur la doc Confluence BCEF :
+#   1. spring-boot-starter-parent / spring-boot-dependencies (standard Maven)
+#   2. spring-boot-maven-plugin (projets sans parent SB mais utilisant le plugin)
+#   3. BOM BCEF fr.bcef:bcef-spring-boot-bom (standard interne BCEF)
+#   4. Dépendances org.springframework.* directes (fallback SF version)
+# ============================================================
+analyze_pom() {
+    local pom_file=$1
+    local sb_version="N/A"
+    local sf_version="N/A"
+    local detected_via="NONE"
+
+    # -------------------------------------------------------
+    # Stratégie 1 : spring-boot-starter-parent ou spring-boot-dependencies
+    # -------------------------------------------------------
+    local sb_artifact
+    sb_artifact="$(grep -oP '<(dependency|parent)>(?:.(?!</\1>))*?<artifactId>spring-boot-(?:dependencies|starter-parent)</artifactId>.{0,300}' \
+        "$pom_file" 2>/dev/null | head -1)"
+
+    # Si pas trouvé → chercher un starter Spring Boot (indique SB sans version explicite souvent)
+    if [[ -z "$sb_artifact" ]]; then
+        sb_artifact="$(grep -oP '<dependency>(?:.(?!</dependency>))*?<artifactId>spring-boot-(?:starter-[^<]+)</artifactId>.{0,300}' \
+            "$pom_file" 2>/dev/null | head -1)"
+    fi
+
+    if [[ -n "$sb_artifact" ]]; then
+        local raw_version
+        raw_version=$(echo "$sb_artifact" | grep -oP '(?<=<version>)[^<]+' | head -1)
+        if [[ -n "$raw_version" ]]; then
+            sb_version=$(resolve_maven_property "$raw_version" "$pom_file")
+        else
+            # Pas de version explicite → héritée du parent (BOM ou parent SB)
+            sb_version="INHERITED"
+        fi
+        detected_via="STARTER_PARENT_OR_DEP"
+    fi
+
+    # -------------------------------------------------------
+    # [A1] Stratégie 2 : spring-boot-maven-plugin
+    # -------------------------------------------------------
+    if [[ "$sb_version" == "N/A" ]] && grep -q "spring-boot-maven-plugin" "$pom_file" 2>/dev/null; then
+        local plugin_block
+        plugin_block="$(grep -oP '(?<=<artifactId>spring-boot-maven-plugin</artifactId>).{0,200}' "$pom_file" | head -1)"
+        local plugin_version
+        plugin_version=$(echo "$plugin_block" | grep -oP '(?<=<version>)[^<]+' | head -1)
+        if [[ -n "$plugin_version" ]]; then
+            sb_version=$(resolve_maven_property "$plugin_version" "$pom_file")
+        else
+            sb_version="DETECTED_NO_VERSION"
+        fi
+        detected_via="MAVEN_PLUGIN"
+    fi
+
+    # -------------------------------------------------------
+    # [A4] Stratégie 3 : BOM BCEF fr.bcef:bcef-spring-boot-bom
+    # La version du BOM encode la version SB : ex 2.6.3-2024-01 → SB 2.6.3
+    # -------------------------------------------------------
+    if [[ "$sb_version" == "N/A" ]]; then
+        local bom_block
+        bom_block="$(grep -oP '<dependency>(?:.(?!</dependency>))*?<artifactId>'"${BCEF_BOM_ARTIFACT}"'</artifactId>.{0,300}' \
+            "$pom_file" 2>/dev/null | head -1)"
+        if [[ -n "$bom_block" ]]; then
+            local bom_version
+            bom_version=$(echo "$bom_block" | grep -oP '(?<=<version>)[^<]+' | head -1)
+            if [[ -n "$bom_version" ]]; then
+                bom_version=$(resolve_maven_property "$bom_version" "$pom_file")
+                local sb_from_bom
+                sb_from_bom=$(extract_sb_version_from_bom "$bom_version")
+                if [[ -n "$sb_from_bom" ]]; then
+                    sb_version="$sb_from_bom"
+                else
+                    # Version du BOM non standard → on la garde brute pour traçabilité
+                    sb_version="VIA_BCEF_BOM_${bom_version}"
+                fi
+            else
+                sb_version="VIA_BCEF_BOM_NO_VERSION"
+            fi
+            detected_via="BCEF_BOM"
+        fi
+    fi
+
+    # -------------------------------------------------------
+    # [A2] Stratégie 4 : dépendances org.springframework.* (fallback SF uniquement)
+    # Ce fallback alimente SPRING_FRAMEWORK_VERSION si SB introuvable
+    # -------------------------------------------------------
+    if [[ "$sb_version" == "N/A" ]]; then
+        local sf_artifact
+        sf_artifact="$(grep -oP '<dependency>(?:.(?!</dependency>))*?<groupId>org\.springframework(?:\.boot|\.security|\.data|\.cloud|\.batch)?</groupId>.{0,300}' \
+            "$pom_file" 2>/dev/null | head -1)"
+        if [[ -n "$sf_artifact" ]]; then
+            local raw_sf
+            raw_sf=$(echo "$sf_artifact" | grep -oP '(?<=<version>)[^<]+' | head -1)
+            if [[ -n "$raw_sf" ]]; then
+                sf_version=$(resolve_maven_property "$raw_sf" "$pom_file")
+            else
+                sf_version="INHERITED"
+            fi
+            detected_via="SPRING_DEP_ONLY"
+        fi
+    fi
+
+    echo "${sb_version}|${sf_version}|${detected_via}"
+}
+
+# ============================================================
+# [A5] Analyse Gradle — retourne SB_VERSION|DETECTED_VIA
+# ============================================================
+analyze_gradle() {
+    local gradle_file=$1
+    local sb_version="N/A"
+
+    # Plugin Spring Boot déclaré explicitement avec version
+    sb_version=$(grep -oP "(?<=id ['\"]org\.springframework\.boot['\"] version ['\"])[^'\"']+" \
+        "$gradle_file" 2>/dev/null | head -1)
+
+    # springBootVersion = 'X.Y.Z' dans gradle.properties ou variables
+    if [[ -z "$sb_version" ]]; then
+        sb_version=$(grep -oP "(?<=springBootVersion\s*=\s*['\"])[^'\"']+" \
+            "$gradle_file" 2>/dev/null | head -1)
+    fi
+
+    # Dépendance directe spring-boot-starter:X.Y.Z
+    if [[ -z "$sb_version" ]]; then
+        sb_version=$(grep -oP "(?<=org\.springframework\.boot:spring-boot-starter:)[0-9]+\.[0-9]+\.[0-9A-Z.]+" \
+            "$gradle_file" 2>/dev/null | head -1)
+    fi
+
+    # BOM BCEF dans Gradle
+    if [[ -z "$sb_version" ]]; then
+        local bom_ver
+        bom_ver=$(grep -oP "(?<=${BCEF_BOM_ARTIFACT}:)[0-9]+\.[0-9]+\.[0-9A-Z.-]+" \
+            "$gradle_file" 2>/dev/null | head -1)
+        if [[ -n "$bom_ver" ]]; then
+            local sb_from_bom
+            sb_from_bom=$(extract_sb_version_from_bom "$bom_ver")
+            sb_version="${sb_from_bom:-VIA_BCEF_BOM_${bom_ver}}"
+        fi
+    fi
+
+    if [[ -n "$sb_version" && "$sb_version" != "N/A" ]]; then
+        echo "${sb_version}|GRADLE"
+    else
+        echo "N/A|NONE"
+    fi
+}
+
+# ============================================================
+# INIT CSV
+# En-tête aligné avec la doc Confluence + colonne SPRING_DETECTED ajoutée
+# ============================================================
+output_csv_file=pipelines-info.csv
+csv_header="PROJECT_ID,AP_CODE,PROJECT_NAME,PIPELINE_NAME,PIPELINE_BRANCH,DEFAULT_BRANCH,PROTECTED,MERGED,LAST_COMMIT"
+csv_header="${csv_header},GITLAB_CI,JENKINS,TEMPLATE_TYPE,TEMPLATE_NAME,TEMPLATE_BRANCH,CUSTOM_DOCKERFILE"
+csv_header="${csv_header},DEROGATION,DEROGATION_SPRINGBOOT,RELEASE_BRANCHES,POM_XML,SPRING_BOOT_VERSION,SPRING_FRAMEWORK_VERSION"
+csv_header="${csv_header},REST_ASSURED,SELENIUM,SPRING_DETECTED,GITLAB_PROJECT_ID,GITLAB_URL"
+echo "$csv_header" > $output_csv_file
+
+: > ap-codes.cache
+
+# ============================================================
+# BOUCLE PRINCIPALE
+# ============================================================
+while true; do
+    projects=$(get_projects)
+    if [[ -n "$projects" ]]; then
+        echo "Processing page $page ... (memory: $(cat /sys/fs/cgroup/memory/memory.memsw.usage_in_bytes \
+            2>/dev/null || echo "N/A"))"
+
+        while IFS=',' read -r gitlab_project_id pipeline_name gitlab_url project_name; do
+            branches=$(get_branches "$gitlab_project_id")
+
+            while IFS='@' read -r branch default_branch protected_branch merged_branch committed_date; do
+                # Drapeaux booléens
+                [[ "$default_branch"   == "true" ]] && isDefaultBranch="OUI" || isDefaultBranch="NON"
+                [[ "$protected_branch" == "true" ]] && isProtected="OUI"      || isProtected="NON"
+                [[ "$merged_branch"    == "true" ]] && isMerged="OUI"          || isMerged="NON"
+                lastCommitDate=$(echo "$committed_date" | cut -dT -f1)
+
+                # Initialisation des variables
+                toolchainProjectID=""
+                apCode=""
+                gitLabCiFileFound="NON"
+                jenkinsFileFound="NON"
+                jenkinsFileTechUsed="NON"
+                templateType="N/A"
+                templateName="N/A"
+                templateBranch="N/A"
+                customDockerfileUsed="N/A"
+                derogUnitTestUsed="N/A"
+                derogSpringBootUsed="N/A"
+                releaseBranches="N/A"
+                pomXmlFileFound="NON"
+                springBootVersion="N/A"
+                springFrameworkVersion="N/A"
+                springDetected="NONE"
+                restAssured="N/A"
+                selenium="N/A"
+
+                # ----------------------------------------------------------
+                # Récupération des fichiers CI
+                # ----------------------------------------------------------
+                curl -ksf --header "PRIVATE-TOKEN: $git_token" \
+                    "$API_URL/projects/$gitlab_project_id/repository/files/.gitlab-ci.yml?ref=$branch" \
+                    | jq -r '.content' > .gitLab-ci.yml.base64
+                curl -ksf --header "PRIVATE-TOKEN: $git_token" \
+                    "$API_URL/projects/$gitlab_project_id/repository/files/Jenkinsfile?ref=$branch" \
+                    | jq -r '.content' > Jenkinsfile.base64
+
+                [[ -s .gitLab-ci.yml.base64 && "$(cat .gitLab-ci.yml.base64)" != "null" ]] \
+                    && gitLabCiFileFound="OUI"
+                if [[ -s Jenkinsfile.base64 && "$(cat Jenkinsfile.base64)" != "null" ]]; then
+                    jenkinsFileFound="OUI"
+                    base64 -di Jenkinsfile.base64 > Jenkinsfile
+                fi
+
+                # ----------------------------------------------------------
+                # Récupération pom.xml racine
+                # ----------------------------------------------------------
+                pomXmlFileFound=$(fetch_and_process_pom "$gitlab_project_id" "$branch" "pom.xml" "pom.xml")
+
+                # ----------------------------------------------------------
+                # [A5] Récupération build.gradle si pas de pom.xml
+                # ----------------------------------------------------------
+                gradleFileFound="NON"
+                if [[ "$pomXmlFileFound" == "NON" ]]; then
+                    for gradle_name in "build.gradle" "build.gradle.kts"; do
+                        encoded_gradle=$(python3 -c \
+                            "import urllib.parse; print(urllib.parse.quote('$gradle_name'))" 2>/dev/null \
+                            || echo "$gradle_name")
+                        curl -ksf --header "PRIVATE-TOKEN: $git_token" \
+                            "$API_URL/projects/$gitlab_project_id/repository/files/${encoded_gradle}?ref=$branch" \
+                            | jq -r '.content' > gradle.base64
+                        if [[ -s gradle.base64 && "$(cat gradle.base64)" != "null" ]]; then
+                            base64 -di gradle.base64 > build.gradle
+                            gradleFileFound="OUI"
+                            break
+                        fi
+                    done
+                fi
+
+                # ----------------------------------------------------------
+                # Traitement Jenkinsfile
+                # ----------------------------------------------------------
+                if [[ "$jenkinsFileFound" == "OUI" ]]; then
+                    if grep -q "Jenkinsfile_tech" Jenkinsfile; then
+                        jenkinsFileTechUsed="OUI"
+                        curl -ksf --header "PRIVATE-TOKEN: $git_token" \
+                            "$API_URL/projects/$gitlab_project_id/repository/files/pipeline%2Fenv_variable.groovy?ref=$branch" \
+                            | jq -r '.content' | base64 -di > env_variable.groovy
+
+                        toolchainProjectID=$(grep -ioE 'PROJECT_ID\s*=\s*"[^"]*"' env_variable.groovy \
+                            | awk 'NR==1' | grep -oE '[0-9]+')
+
+                        if [[ -n "$toolchainProjectID" ]]; then
+                            apCode=$(grep "^$toolchainProjectID:" ap-codes.cache | cut -d: -f2)
+                            if [[ -z "$apCode" ]]; then
+                                apCode=$(curl -ksf --max-time 300 -X 'GET' \
+                                    "http://s00vl9980663.fr.net.intra:10443/api/v2/projects/${toolchainProjectID}/code_ap?of_space=yes" \
+                                    -H 'accept: application/json' \
+                                    -H 'X-PRIVATE-TOKEN: gVI1JwmZWhoScWHLwjXT' \
+                                    | jq -r '.items[].code_ap')
+                                [[ "$apCode" =~ ^AP[0-9]+$ ]] \
+                                    && echo "$toolchainProjectID:$apCode" >> ap-codes.cache
+                            fi
+                        fi
+
+                        loadStatement=$(grep -Eo "load '../build/(CI|CD)/Jenkinsfile_tech'" Jenkinsfile | head -n 1)
+                        pattern="build/(CI|CD)/Jenkinsfile_tech"
+                        [[ $loadStatement =~ $pattern ]] && templateType=${BASH_REMATCH[1]}
+
+                        urlTemplate=$(grep -Eo \
+                            'url:\s*"https://gitlab-dogen\.group\.echonet/dm/bddf/bddf/templates_bddf/.+\.git"' \
+                            Jenkinsfile | head -n 1)
+                        pattern="https://gitlab-dogen\.group\.echonet/dm/bddf/bddf/templates_bddf/(.+)\.git"
+                        if [[ "$urlTemplate" =~ $pattern ]]; then
+                            templateName=${BASH_REMATCH[1]}
+                            templateVersionStatement=$(grep -Eo \
+                                '"env\.VERSION(_TEMPLATE_CI)?\s*=.*' env_variable.groovy | tail -n 1)
+                            pattern='env\.VERSION(_TEMPLATE_CI)?\s*=\s*"([^"]+)"'
+                            [[ "$templateVersionStatement" =~ $pattern ]] && templateBranch=${BASH_REMATCH[2]}
+                        fi
+
+                        customDockerfileStatement=$(grep -Eo \
+                            '^\s*env\.CUSTOM_DOCKERFILE\s*=.*' env_variable.groovy | tail -n 1)
+                        pattern='env\.CUSTOM_DOCKERFILE\s*=\s*"([^"]+)"'
+                        [[ "$customDockerfileStatement" =~ $pattern ]] && customDockerfileUsed=${BASH_REMATCH[1]}
+
+                        derogUnitTestStatement=$(grep -Eo \
+                            '^\s*env\.DEROGATION\s*=.*' env_variable.groovy | tail -n 1)
+                        pattern='env\.DEROGATION\s*=\s*"([^"]+)"'
+                        [[ "$derogUnitTestStatement" =~ $pattern ]] && derogUnitTestUsed=${BASH_REMATCH[1]}
+
+                        derogSpringBootStatement=$(grep -Eo \
+                            '^\s*env\.DEROGATION_SPRINGBOOT\s*=.*' env_variable.groovy | tail -n 1)
+                        pattern='env\.DEROGATION_SPRINGBOOT\s*=\s*"([^"]+)"'
+                        if [[ "$derogSpringBootStatement" =~ $pattern ]]; then
+                            [[ "${BASH_REMATCH[1]}" == "true" ]] \
+                                && derogSpringBootUsed="OUI" || derogSpringBootUsed="NON"
+                        fi
+
+                        releaseBranchesStatement=$(grep -Eo \
+                            '^\s*env\.RELEASE_BRANCH\s*=.*' env_variable.groovy | tail -n 1)
+                        pattern='env\.RELEASE_BRANCH\s*=\s*"([^"]+)"'
+                        [[ "$releaseBranchesStatement" =~ $pattern ]] && releaseBranches=${BASH_REMATCH[1]}
+
+                    else
+                        # Jenkinsfile non-tech (sans Jenkinsfile_tech)
+                        toolchainProjectID=$(grep -Ei 'PROJECT_ID\s*=\s*"[0-9]+"' Jenkinsfile | grep -oE '[0-9]+')
+                        code=$(grep -Ei '^APPLICATION_CODE\s*=\s*".*"' Jenkinsfile | grep -oE '[0-9]+')
+                        [[ -n "$code" ]] && apCode="AP$code"
+                    fi
+                fi
+
+                # ===========================================================
+                # DÉTECTION SPRING — MULTI-STRATÉGIES (aligné doc Confluence)
+                # ===========================================================
+                if [[ "$pomXmlFileFound" == "OUI" ]]; then
+                    IFS='|' read -r springBootVersion springFrameworkVersion springDetected \
+                        <<< "$(analyze_pom "pom.xml")"
+
+                    # [A3] Descente sous-modules si rien trouvé à la racine
+                    # Cas typique BCEF : pom.xml racine = agrégateur sans dépendances Spring
+                    if [[ "$springBootVersion" == "N/A" && "$springFrameworkVersion" == "N/A" ]]; then
+                        modules=$(grep -oP '(?<=<module>)[^<]+(?=</module>)' pom.xml 2>/dev/null)
+                        for module in $modules; do
+                            encoded_mod=$(python3 -c \
+                                "import urllib.parse; print(urllib.parse.quote('${module}/pom.xml'))" \
+                                2>/dev/null || echo "${module}%2Fpom.xml")
+                            sub_found=$(fetch_and_process_pom \
+                                "$gitlab_project_id" "$branch" "$encoded_mod" "pom-sub.xml")
+                            if [[ "$sub_found" == "OUI" ]]; then
+                                IFS='|' read -r sub_sb sub_sf sub_det <<< "$(analyze_pom "pom-sub.xml")"
+                                if [[ "$sub_sb" != "N/A" || "$sub_sf" != "N/A" ]]; then
+                                    springBootVersion=$sub_sb
+                                    springFrameworkVersion=$sub_sf
+                                    springDetected="${sub_det}_SUBMODULE_${module}"
+                                    break
+                                fi
+                            fi
+                        done
+                    fi
+
+                    restAssured=$(grep -q "<artifactId>rest-assured</artifactId>" pom.xml \
+                        && echo "OUI" || echo "NON")
+                    selenium=$(grep -q "<artifactId>selenium-java</artifactId>" pom.xml \
+                        && echo "OUI" || echo "NON")
+
+                # [A5] Analyse Gradle si pas de pom.xml
+                elif [[ "$gradleFileFound" == "OUI" ]]; then
+                    IFS='|' read -r springBootVersion springDetected <<< "$(analyze_gradle "build.gradle")"
+                    pomXmlFileFound="NON_GRADLE"
+                fi
+
+                # ----------------------------------------------------------
+                # Construction du CSV
+                # Ordre des colonnes aligné avec la doc Confluence
+                # ----------------------------------------------------------
+                csv_record="$toolchainProjectID,$apCode,$project_name"
+                csv_record="${csv_record},${pipeline_name},${branch//,/,},$isDefaultBranch"
+                csv_record="${csv_record},$isProtected,$isMerged,$lastCommitDate"
+                csv_record="${csv_record},$gitLabCiFileFound,$jenkinsFileFound"
+                csv_record="${csv_record},$jenkinsFileTechUsed,$templateType,$templateName,$templateBranch"
+                csv_record="${csv_record},$customDockerfileUsed,$derogUnitTestUsed,$derogSpringBootUsed"
+                csv_record="${csv_record},${releaseBranches//,/,}"
+                csv_record="${csv_record},$pomXmlFileFound,$springBootVersion,$springFrameworkVersion"
+                csv_record="${csv_record},$restAssured,$selenium,$springDetected"
+                csv_record="${csv_record},$gitlab_project_id,$gitlab_url"
+                echo "$csv_record" >> $output_csv_file
+
+            done < <(echo "$branches")
+        done < <(echo "$projects")
+    else
+        break
+    fi
+    page=$((page+1))
+done
+
+cat $output_csv_file
